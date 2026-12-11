@@ -1,0 +1,10 @@
+{
+  "name": "gemini-web-local-hub-guide",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "engines": { "node": ">=20" },
+  "scripts": { "setup": "node setup.mjs", "start": "node setup.mjs start" },
+  "dependencies": { "gemini-local-master-hub": "2.0.6" }
+}

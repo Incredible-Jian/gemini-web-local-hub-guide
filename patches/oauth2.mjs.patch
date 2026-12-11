@@ -1,0 +1,114 @@
+diff --git a/oauth2.mjs b/oauth2.mjs
+--- a/oauth2.mjs
++++ b/oauth2.mjs
+@@ -256,6 +256,33 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
+     if (dirty) saveState();
+   }
+ 
++  function lookupClient(id) {
++    const manualClient = getConfig()?.webOAuthClient;
++    if (manualClient && manualClient.client_id === id) return manualClient;
++    return Object.hasOwn(state.clients, id) ? state.clients[id] : undefined;
++  }
++
++  function clientAuthenticated(expectedId, params, header) {
++    const client = lookupClient(expectedId);
++    if (!client) return false;
++    let presentedId = params.get("client_id") || "";
++    let secret = params.get("client_secret") || "";
++    if (header) {
++      if (presentedId || secret || !/^Basic [A-Za-z0-9+/]+={0,2}$/i.test(header)) return false;
++      const decoded = Buffer.from(header.slice(6), "base64").toString("utf8");
++      const delimiter = decoded.indexOf(":");
++      if (delimiter < 1) return false;
++      try {
++        presentedId = decodeURIComponent(decoded.slice(0, delimiter).replaceAll("+", " "));
++        secret = decodeURIComponent(decoded.slice(delimiter + 1).replaceAll("+", " "));
++      } catch { return false; }
++    }
++    if (presentedId && presentedId !== expectedId) return false;
++    return client.secretHash
++      ? Boolean(presentedId && secret && safeEq(sha256Hex(secret), client.secretHash))
++      : !header && !secret;
++  }
++
+   function isValidPkceS256Challenge(c) {
+     return typeof c === "string" && /^[A-Za-z0-9_-]{43,128}$/.test(c);
+   }
+@@ -404,7 +431,7 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
+         response_types_supported: ["code"],
+         grant_types_supported: ["authorization_code", "refresh_token"],
+         code_challenge_methods_supported: ["S256"],
+-        token_endpoint_auth_methods_supported: ["none"],
++        token_endpoint_auth_methods_supported: ["none", "client_secret_basic", "client_secret_post"],
+         scopes_supported: ["mcp:tools"]
+       });
+       return true;
+@@ -492,8 +519,8 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
+         writeJson(res, 400, { error: "invalid_request", error_description: vUri.reason });
+         return true;
+       }
+-      const client = state.clients[clientId];
+-      if (client && !client.redirect_uris.includes(redirectUri)) {
++      const client = lookupClient(clientId);
++      if (!client || !client.redirect_uris.includes(redirectUri)) {
+         writeJson(res, 400, { error: "invalid_request", error_description: "redirect_uri does not match registered client" });
+         return true;
+       }
+@@ -558,8 +585,8 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
+         writeJson(res, 400, { error: "invalid_request", error_description: "PKCE S256 code_challenge (43-128 base64url chars) required" });
+         return true;
+       }
+-      const registeredClient = state.clients[clientId];
+-      if (registeredClient && !registeredClient.redirect_uris.includes(redirectUri)) {
++      const registeredClient = lookupClient(clientId);
++      if (!registeredClient || !registeredClient.redirect_uris.includes(redirectUri)) {
+         writeJson(res, 400, { error: "invalid_request", error_description: "redirect_uri does not match registered client" });
+         return true;
+       }
+@@ -674,16 +701,14 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
+         const code = params.get("code") || "";
+         const codeVerifier = params.get("code_verifier") || "";
+         const redirectUri = params.get("redirect_uri") || "";
+-        const clientId = params.get("client_id") || "";
+ 
+         const rec = authCodes.get(code);
+-        authCodes.delete(code); // strictly single-use
+         if (!rec || rec.expiresAt <= Date.now()) {
+           writeJson(res, 400, { error: "invalid_grant", error_description: "Invalid or expired authorization code" });
+           return true;
+         }
+-        if (clientId && rec.client_id !== clientId) {
+-          writeJson(res, 400, { error: "invalid_grant", error_description: "client_id mismatch" });
++        if (!clientAuthenticated(rec.client_id, params, req.headers.authorization)) {
++          writeJson(res, 401, { error: "invalid_client" }, { "WWW-Authenticate": 'Basic realm="Gemini Hub"' });
+           return true;
+         }
+         if (redirectUri && rec.redirect_uri !== redirectUri) {
+@@ -696,6 +721,7 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
+           return true;
+         }
+ 
++        authCodes.delete(code); // consume only after authentication and PKCE verification
+         const accessToken = `gmh_at_${crypto.randomBytes(32).toString("base64url")}`;
+         const refreshToken = `gmh_rt_${crypto.randomBytes(32).toString("base64url")}`;
+         const accessHash = sha256Hex(accessToken);
+@@ -727,7 +753,6 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
+ 
+       if (grantType === "refresh_token") {
+         const refreshToken = params.get("refresh_token") || "";
+-        const clientId = params.get("client_id") || "";
+         if (!refreshToken) {
+           writeJson(res, 400, { error: "invalid_request", error_description: "Missing refresh_token" });
+           return true;
+@@ -747,8 +772,8 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
+           writeJson(res, 400, { error: "invalid_grant", error_description: "Expired refresh_token" });
+           return true;
+         }
+-        if (clientId && oldRec.client_id !== clientId) {
+-          writeJson(res, 400, { error: "invalid_grant", error_description: "client_id mismatch" });
++        if (!clientAuthenticated(oldRec.client_id, params, req.headers.authorization)) {
++          writeJson(res, 401, { error: "invalid_client" }, { "WWW-Authenticate": 'Basic realm="Gemini Hub"' });
+           return true;
+         }
+ 

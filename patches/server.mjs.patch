@@ -1,0 +1,124 @@
+diff --git a/server.mjs b/server.mjs
+--- a/server.mjs
++++ b/server.mjs
+@@ -366,7 +366,7 @@ function audit(tool, detail, meta = {}) {
+ 
+ function resolvePathSafe(targetPath) {
+   syncConfigFromDiskIfChanged();
+-  return resolvePathWithSecurity(targetPath, {
++  const approvedPath = resolvePathWithSecurity(targetPath, {
+     allowAllPaths: Boolean(config.allowAllPaths),
+     allowedRoots: Array.isArray(config.allowedRoots) ? config.allowedRoots : [],
+     sensitivePathGuard: config.sensitivePathGuard !== false,
+@@ -375,6 +375,13 @@ function resolvePathSafe(targetPath) {
+     blockedPaths: Array.isArray(config.blockedPaths) ? config.blockedPaths : [],
+     allowedSensitivePaths: Array.isArray(config.allowedSensitivePaths) ? config.allowedSensitivePaths : []
+   });
++  const canonical = fs.existsSync(approvedPath) ? fs.realpathSync.native(approvedPath) : approvedPath;
++  for (const candidate of [approvedPath, canonical]) {
++    if (candidate.replaceAll(path.sep, "/").split("/").some(segment => segment.toLowerCase() === ".git")) {
++      throw new Error("Direct access to Git metadata is blocked.");
++    }
++  }
++  return approvedPath;
+ }
+ 
+ function readTailLinesSafe(filePath, tailLines, maxWindowBytes = 512 * 1024) {
+@@ -2019,6 +2026,7 @@ function createMcpServer(requestContext = {}) {
+   const registeredToolNames = [];
+   server.tool = (name, ...rest) => {
+     if (!isToolEnabledForGroups(name, effectiveToolGroups)) return;
++    if (!config.webAllowedTools?.includes(name)) return;
+     registeredToolNames.push(name);
+     return _origRegisterTool(name, ...rest);
+   };
+@@ -2529,7 +2537,18 @@ function createMcpServer(requestContext = {}) {
+       else args = ["-C", resolved, "log", `--oneline`, `-n`, String(limit)];
+ 
+       try {
+-        const { stdout, stderr } = await execFileAsync("git", args, { timeout: 15000 });
++        if (mode === "diff" && filePath) resolvePathSafe(path.resolve(resolved, filePath));
++        if (mode === "diff" || mode === "diff_stat") args.splice(3, 0, "--no-ext-diff", "--no-textconv");
++        const { stdout, stderr } = await execFileAsync(config.webGitExe, [
++          "--literal-pathspecs", "-c", "core.fsmonitor=false", ...args,
++        ], { timeout: 15000, env: {
++          SystemRoot: process.env.SystemRoot,
++          TEMP: process.env.TEMP,
++          GIT_CONFIG_NOSYSTEM: "1",
++          GIT_CONFIG_GLOBAL: "NUL",
++          GIT_OPTIONAL_LOCKS: "0",
++          GIT_TERMINAL_PROMPT: "0",
++        } });
+         const cap = config.maxOutputChars || 32000;
+         const text = (stdout || stderr || "(clean / empty)").slice(0, cap);
+         return { content: [{ type: "text", text }] };
+@@ -2884,6 +2903,52 @@ function createMcpServer(requestContext = {}) {
+     }
+   );
+ 
++
++  server.tool(
++    "web_project_check",
++    "List or run a registered, read-only project check. No shell commands or arbitrary arguments.",
++    {
++      projectDir: z.string().describe("Absolute path of an authorized project root"),
++      check: z.enum(["list", "git_diff_check", "package_json"]).default("list"),
++    },
++    async ({ projectDir, check }) => {
++      try {
++        const cwd = fs.realpathSync.native(resolvePathSafe(projectDir));
++        const project = config.webProjectChecks.find(entry => path.normalize(entry.root).toLowerCase() === path.normalize(cwd).toLowerCase());
++        const checks = project?.checks || [];
++        if (check === "list") {
++          return { content: [{ type: "text", text: JSON.stringify({ checks }) }] };
++        }
++        if (!checks.includes(check)) throw new Error("Check is not registered for this project");
++        audit("web_project_check", { cwd, check });
++        if (check === "package_json") {
++          const manifest = resolvePathSafe(path.join(cwd, "package.json"));
++          if (fs.statSync(manifest).size > 2 * 1024 * 1024) throw new Error("Manifest is too large");
++          JSON.parse(fs.readFileSync(manifest, "utf8").replace(/^\uFEFF/, ""));
++          return { content: [{ type: "text", text: "package.json is valid JSON." }] };
++        }
++        // Pin Git flags and disable external diff or text conversion drivers.
++        const gitEnv = {
++          SystemRoot: process.env.SystemRoot,
++          TEMP: process.env.TEMP,
++          GIT_CONFIG_NOSYSTEM: "1",
++          GIT_CONFIG_GLOBAL: "NUL",
++          GIT_OPTIONAL_LOCKS: "0",
++          GIT_TERMINAL_PROMPT: "0",
++        };
++        for (const extra of [[], ["--cached"]]) {
++          await execFileAsync(config.webGitExe, [
++            "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", "--check", ...extra, "--",
++          ], { cwd, env: gitEnv, timeout: 15000, maxBuffer: 64000 });
++        }
++        return { content: [{ type: "text", text: "Git diff whitespace check passed." }] };
++      } catch (error) {
++        const detail = [error.stderr, error.stdout].filter(Boolean).join("\\n") || error.message;
++        return { isError: true, content: [{ type: "text", text: String(detail).slice(0, 4000) }] };
++      }
++    }
++  );
++
+   // 45. Parallel verification checks (run up to 6 commands concurrently with compact summaries)
+   server.tool(
+     "run_checks",
+@@ -3320,6 +3385,16 @@ const httpServer = http.createServer(async (req, res) => {
+     return;
+   }
+ 
++  if (authMode === "oauth2" && ["/oauth/register", "/oauth/authorize", "/oauth/token"].includes(url.pathname)) {
++    const route = url.pathname;
++    const method = req.method;
++    res.once("finish", () => {
++      const status = res.statusCode;
++      const location = res.getHeader("Location");
++      const callbackHost = typeof location === "string" && URL.canParse(location) ? new URL(location).hostname : undefined;
++      audit("oauth_http_result", { route, method, status, callbackHost }, { ok: status < 400 });
++    });
++  }
+   const clientIp = getClientIp(req);
+   if (isAuthRateLimited(clientIp)) {
+     res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "60" });
