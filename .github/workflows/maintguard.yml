@@ -1,0 +1,49 @@
+name: MaintGuard Security & Triage
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  issues:
+    types: [opened]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  pr-and-governance:
+    name: MaintGuard PR Firewall & Governance Audit
+    if: github.event_name != 'issues'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Run MaintGuard PR & Diff Security Firewall
+        uses: Incredible-Jian/maintguard@v0.2.0
+        with:
+          mode: "pr-review"
+          fail-on: "high"
+          enable-openai: "false"
+
+      - name: Run MaintGuard OSS Governance Scorecard
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        uses: Incredible-Jian/maintguard@v0.2.0
+        with:
+          mode: "governance"
+
+  issue-triage:
+    name: MaintGuard Issue Triage
+    if: github.event_name == 'issues'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Triage Incoming Issue
+        uses: Incredible-Jian/maintguard@v0.2.0
+        with:
+          mode: "issue-triage"
